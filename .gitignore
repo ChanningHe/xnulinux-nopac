@@ -1,0 +1,27 @@
+# Nix build outputs
+result
+result-*
+
+# Compiled binaries & kernel objects
+*.o
+*.ko
+*.mod
+*.mod.c
+*.order
+*.symvers
+.*.cmd
+/build/
+
+# Apple images, firmware, extracted macOS trees & logs (NEVER commit Apple binaries!)
+*.img
+*.dmg
+*.ipsw
+*.tar
+*.tar.*
+*.raw
+*.bin
+*.tc
+*.log
+kit/
+macos/
+work/

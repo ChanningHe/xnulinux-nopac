@@ -1,0 +1,357 @@
+diff --git a/fki-ko/fki_arm64.c b/fki-ko/fki_arm64.c
+index 6322cb2..ab02bef 100644
+--- a/fki-ko/fki_arm64.c
++++ b/fki-ko/fki_arm64.c
+@@ -130,6 +130,10 @@ EXPORT_SYMBOL(fki_region_free);
+ 
+ static __always_inline void keys_read(struct fki_pac_keys *k)
+ {
++	if (!system_supports_address_auth()) {
++		memset(k, 0, sizeof(*k));
++		return;
++	}
+ 	k->ia[0] = read_sysreg_s(SYS_APIAKEYLO_EL1); k->ia[1] = read_sysreg_s(SYS_APIAKEYHI_EL1);
+ 	k->ib[0] = read_sysreg_s(SYS_APIBKEYLO_EL1); k->ib[1] = read_sysreg_s(SYS_APIBKEYHI_EL1);
+ 	k->da[0] = read_sysreg_s(SYS_APDAKEYLO_EL1); k->da[1] = read_sysreg_s(SYS_APDAKEYHI_EL1);
+@@ -140,6 +144,8 @@ static __always_inline void keys_read(struct fki_pac_keys *k)
+ 
+ static __always_inline void keys_write(const struct fki_pac_keys *k)
+ {
++	if (!system_supports_address_auth())
++		return;
+ 	write_sysreg_s(k->ia[0], SYS_APIAKEYLO_EL1); write_sysreg_s(k->ia[1], SYS_APIAKEYHI_EL1);
+ 	write_sysreg_s(k->ib[0], SYS_APIBKEYLO_EL1); write_sysreg_s(k->ib[1], SYS_APIBKEYHI_EL1);
+ 	write_sysreg_s(k->da[0], SYS_APDAKEYLO_EL1); write_sysreg_s(k->da[1], SYS_APDAKEYHI_EL1);
+@@ -718,10 +724,8 @@ int fki_arch_init(void)
+ 		pr_err("fki: Linux runs at EL2 (VHE) here and a foreign kernel needs it at EL1: boot with kvm-arm.mode=nvhe, or use a guest\n");
+ 		return -ENODEV;
+ 	}
+-	if (!system_supports_address_auth()) {
+-		pr_err("fki: no pointer authentication (FEAT_PAuth) on this CPU, or this kernel does not use it: the foreign kernel's entry switches its keys\n");
+-		return -ENODEV;
+-	}
++	if (!system_supports_address_auth())
++		pr_warn("fki: no pointer authentication (FEAT_PAuth) on this CPU: running in software no-PAC mode\n");
+ 	for_each_possible_cpu(cpu) {
+ 		struct page *pg = alloc_pages(GFP_KERNEL, FKI_ALT_STACK_ORDER);
+ 
+diff --git a/xnu-ko/macho.c b/xnu-ko/macho.c
+index 710ed2c..b027349 100644
+--- a/xnu-ko/macho.c
++++ b/xnu-ko/macho.c
+@@ -164,6 +164,8 @@ int macho_copy(struct xnu_image *img, void *dst)
+ 
+ static inline u64_t sign(u64_t v, unsigned key, u64_t disc)
+ {
++	if (!(fki_caps() & FKI_CAP_PAC))
++		return v;
+ 	switch (key) {
+ 	case 0: asm volatile(".arch_extension pauth\n\tpacia %0, %1" : "+r"(v) : "r"(disc)); break;
+ 	case 1: asm volatile(".arch_extension pauth\n\tpacib %0, %1" : "+r"(v) : "r"(disc)); break;
+diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
+index 8eec235..d4764b4 100644
+--- a/xnu-ko/xnu_main.c
++++ b/xnu-ko/xnu_main.c
+@@ -14,6 +14,7 @@
+ #include "macho.h"
+ #include "adt.h"
+ #include "world.h"
++#include "pac_rewrite.h"
+ #include "../xnu-patches/include/linux64_abi.h"
+ 
+ static char *image = "xnu/kernel.macho";
+@@ -234,6 +235,7 @@ static void logkv(const char *k, u64_t v)
+ }
+ 
+ /* ---- M1 ---- */
++static void nopac_patch_image(struct xnu_image *im);
+ typedef unsigned long (*strlen_fn)(const char *);
+ typedef unsigned int (*crc32_fn)(unsigned int, const void *, unsigned long);
+ 
+@@ -245,6 +247,8 @@ static int run_m1(void)
+ 	fki_leave(c, &saved);
+ 	logkv("xnu: threaded fixups applied", (u64_t)n);
+ 	if (n < 0) return n;
++	if (!(fki_caps() & FKI_CAP_PAC))
++		nopac_patch_image(&img);
+ 	u64_t v = macho_sym(&img, "_version"), sl = macho_sym(&img, "_strlen"), cr = macho_sym(&img, "_crc32");
+ 	if (!v || !sl || !cr) { logs("xnu: symbols missing"); return -2; }
+ 	c = fki_enter(&xnu_W.xnu_keys, &saved);
+@@ -484,6 +488,13 @@ static int xnu_fault(unsigned long far, unsigned long esr, void *regs)
+ 	logkv("xnu:   lr ", fki_regs_lr(regs));
+ 	logkv("xnu:   far", far);
+ 	logkv("xnu:   esr", esr);
++	if ((esr >> 26) == 0 && !(pc & 3)) {
++		fki_u64 w0 = 0, w1 = 0;
++		if (fki_high_read_u64x2(pc & ~7UL, &w0, &w1) == 0) {
++			u32_t insn = (pc & 4) ? (u32_t)(w0 >> 32) : (u32_t)w0;
++			logkv("xnu:   undef insn", insn);
++		}
++	}
+ 	logkv("xnu:   CPU slot", this_slot());
+ 	logkv("xnu:   x0 ", fki_regs_reg(regs, 0));
+ 	logkv("xnu:   x1 ", fki_regs_reg(regs, 1));
+@@ -787,6 +798,10 @@ static void derive_user_pac_keys(u64_t rop_pid, u64_t jop_pid, int djop,
+ static __always_inline u64_t xnu_user_pac_exec(u64_t val, u64_t disc,
+ 					       unsigned int key, unsigned int is_auth)
+ {
++	if (!(fki_caps() & FKI_CAP_PAC)) {
++		(void)disc; (void)key; (void)is_auth;
++		return val;
++	}
+ 	if (!is_auth) {
+ 		u64_t out = val;
+ 		if (key == LINUX64_PAC_KEY_IA)
+@@ -1983,7 +1998,8 @@ static void el0_patch_macho_sections(const struct xnu_image *im, const struct mh
+ 			continue;
+ 		const struct sect64 *sc = (const void *)(s + 1);
+ 		for (u32_t si = 0; si < s->nsects; si++) {
+-			if (!(sc[si].flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)))
++			if (!(sc[si].flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) &&
++			    x_strncmp(sc[si].sectname, "__text", 6) != 0)
+ 				continue;
+ 			if (!sc[si].size || sc[si].addr < s->vmaddr ||
+ 			    sc[si].addr - s->vmaddr > s->vmsize ||
+@@ -2209,6 +2225,233 @@ static void el0_patch_image(struct xnu_image *im)
+ 	}
+ }
+ 
++static void nopac_patch_macho_sections(const struct xnu_image *im, const struct mh64 *mh,
++				       struct pac_stub_pool *stubs,
++				       struct pac_rewrite_stats *st)
++{
++	const char *file = (const char *)im->file;
++	u64_t file_size = im->file_size;
++	u64_t mh_off = (u64_t)((const char *)mh - file);
++	if (mh_off > file_size || file_size - mh_off < sizeof(*mh) ||
++	    mh->magic != MH_MAGIC_64 ||
++	    mh->sizeofcmds > file_size - mh_off - sizeof(*mh) ||
++	    mh->ncmds > mh->sizeofcmds / sizeof(struct lc))
++		return;
++	const struct lc *l = (const void *)(mh + 1);
++	const struct lc *end = (const void *)((const char *)l + mh->sizeofcmds);
++	for (u32_t ci = 0; ci < mh->ncmds && XNU_LC_OK(l, end);
++	     ci++, l = (const void *)((const char *)l + l->cmdsize)) {
++		if (l->cmd != LC_SEGMENT_64 || l->cmdsize < sizeof(struct seg64))
++			continue;
++		const struct seg64 *s = (const void *)l;
++		if (!s->vmsize || !(s->initprot & 4))
++			continue;
++		if ((u64_t)s->nsects > (l->cmdsize - sizeof(*s)) / sizeof(struct sect64))
++			continue;
++		const struct sect64 *sc = (const void *)(s + 1);
++		for (u32_t si = 0; si < s->nsects; si++) {
++			if (!(sc[si].flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) &&
++			    x_strncmp(sc[si].sectname, "__text", 6) != 0)
++				continue;
++			if (!sc[si].size || sc[si].addr < s->vmaddr ||
++			    sc[si].addr - s->vmaddr > s->vmsize ||
++			    sc[si].size > s->vmsize - (sc[si].addr - s->vmaddr))
++				continue;
++			u64_t sec_va;
++			if (!macho_va_to_loaded(im, sc[si].addr, sc[si].size, &sec_va) ||
++			    (sec_va & 3) ||
++			    !va_in_loaded_segs(im, sec_va, sc[si].size))
++				continue;
++			u32_t *ins = (u32_t *)sec_va;
++			u64_t cnt = sc[si].size / 4;
++			for (u64_t i = 0; i < cnt; i++) {
++				pac_u32 rep = 0;
++				u64_t va = sec_va + i * 4;
++				int rc = pac_rewrite_insn(ins[i], va, stubs, &rep, st);
++				if (rc == 1)
++					ins[i] = rep;
++			}
++		}
++	}
++}
++
++static void nopac_find_stub_pool_in_mh(const struct xnu_image *im, const struct mh64 *mh,
++				       struct pac_stub_pool *stubs)
++{
++	const char *file = (const char *)im->file;
++	u64_t file_size = im->file_size;
++	u64_t mh_off = (u64_t)((const char *)mh - file);
++	if (mh_off > file_size || file_size - mh_off < sizeof(*mh) ||
++	    mh->magic != MH_MAGIC_64 ||
++	    mh->sizeofcmds > file_size - mh_off - sizeof(*mh) ||
++	    mh->ncmds > mh->sizeofcmds / sizeof(struct lc))
++		return;
++	const struct lc *l = (const void *)(mh + 1);
++	const struct lc *end = (const void *)((const char *)l + mh->sizeofcmds);
++	for (u32_t ci = 0; ci < mh->ncmds && XNU_LC_OK(l, end);
++	     ci++, l = (const void *)((const char *)l + l->cmdsize)) {
++		if (l->cmd != LC_SEGMENT_64 || l->cmdsize < sizeof(struct seg64))
++			continue;
++		const struct seg64 *s = (const void *)l;
++		if (!(s->initprot & 4) || s->vmsize < 4096)
++			continue;
++		if (x_strncmp(s->segname, "__TEXT_EXEC", 16) != 0)
++			continue;
++		u64_t seg_va;
++		if (!macho_va_to_loaded(im, s->vmaddr, s->vmsize, &seg_va) || (seg_va & 3))
++			continue;
++		u64_t max_end = s->vmaddr;
++		if ((u64_t)s->nsects <= (l->cmdsize - sizeof(*s)) / sizeof(struct sect64)) {
++			const struct sect64 *sc = (const void *)(s + 1);
++			for (u32_t si = 0; si < s->nsects; si++) {
++				if (sc[si].addr + sc[si].size > max_end)
++					max_end = sc[si].addr + sc[si].size;
++			}
++		}
++		u64_t seg_end = s->vmaddr + s->vmsize;
++		if (max_end >= seg_end)
++			continue;
++		u64_t gap = seg_end - max_end;
++		u64_t max_scan = gap < 16384 ? gap : 16384;
++		u32_t *tail = (u32_t *)(seg_va + s->vmsize);
++		u64_t zeros = 0;
++		while (zeros < max_scan / 4 && tail[-1 - (long)zeros] == 0)
++			zeros++;
++		if (zeros > 32) {
++			u64_t avail = (zeros - 16) * 4;
++			u64_t pool_va = seg_va + s->vmsize - avail;
++			pac_stub_pool_init(stubs, (pac_u32 *)pool_va, pool_va, avail);
++			return;
++		}
++	}
++}
++
++static void nopac_find_stub_pool(const struct xnu_image *im, struct pac_stub_pool *stubs)
++{
++	pac_stub_pool_init(stubs, (pac_u32 *)0, 0, 0);
++	const struct mh64 *mh = (const void *)im->file;
++	if (im->filetype == MH_FILESET) {
++		const struct lc *l = (const void *)(im->file + sizeof(*mh));
++		const struct lc *end = (const void *)(im->file + sizeof(*mh) + mh->sizeofcmds);
++		for (u32_t fi = 0; fi < mh->ncmds && XNU_LC_OK(l, end);
++		     fi++, l = (const void *)((const char *)l + l->cmdsize)) {
++			if (l->cmd != LC_FILESET_ENTRY || l->cmdsize < sizeof(struct fileset_entry_lc))
++				continue;
++			const struct fileset_entry_lc *fe = (const void *)l;
++			if (fe->entry_id >= fe->cmdsize ||
++			    !x_str_bounded_eq((const char *)fe + fe->entry_id,
++					      fe->cmdsize - fe->entry_id,
++					      "com.apple.kernel"))
++				continue;
++			if (fe->fileoff <= im->file_size && im->file_size - fe->fileoff >= sizeof(*mh))
++				nopac_find_stub_pool_in_mh(im, (const void *)(im->file + fe->fileoff), stubs);
++			return;
++		}
++		return;
++	}
++	nopac_find_stub_pool_in_mh(im, mh, stubs);
++}
++
++static void nopac_patch_corecrypto_fips(const struct xnu_image *im)
++{
++	if (im->filetype != MH_FILESET)
++		return;
++	const struct mh64 *mh = (const void *)im->file;
++	const struct lc *l = (const void *)(im->file + sizeof(*mh));
++	const struct lc *end = (const void *)(im->file + sizeof(*mh) + mh->sizeofcmds);
++	for (u32_t fi = 0; fi < mh->ncmds && XNU_LC_OK(l, end);
++	     fi++, l = (const void *)((const char *)l + l->cmdsize)) {
++		if (l->cmd != LC_FILESET_ENTRY || l->cmdsize < sizeof(struct fileset_entry_lc))
++			continue;
++		const struct fileset_entry_lc *fe = (const void *)l;
++		if (fe->entry_id >= fe->cmdsize ||
++		    !x_str_bounded_eq((const char *)fe + fe->entry_id,
++				      fe->cmdsize - fe->entry_id,
++				      "com.apple.kec.corecrypto"))
++			continue;
++		if (fe->fileoff > im->file_size || im->file_size - fe->fileoff < sizeof(*mh))
++			return;
++		const struct mh64 *cmh = (const void *)(im->file + fe->fileoff);
++		if (cmh->magic != MH_MAGIC_64 ||
++		    cmh->sizeofcmds > im->file_size - fe->fileoff - sizeof(*cmh) ||
++		    cmh->ncmds > cmh->sizeofcmds / sizeof(struct lc))
++			return;
++		const struct lc *cl = (const void *)(cmh + 1);
++		const struct lc *cend = (const void *)((const char *)cl + cmh->sizeofcmds);
++		for (u32_t ci = 0; ci < cmh->ncmds && XNU_LC_OK(cl, cend);
++		     ci++, cl = (const void *)((const char *)cl + cl->cmdsize)) {
++			if (cl->cmd != LC_SYMTAB || cl->cmdsize < sizeof(struct symtab_lc))
++				continue;
++			const struct symtab_lc *st = (const void *)cl;
++			if ((u64_t)st->symoff > im->file_size ||
++			    (u64_t)st->nsyms > (im->file_size - st->symoff) / sizeof(struct nlist64) ||
++			    (u64_t)st->stroff > im->file_size ||
++			    (u64_t)st->strsize > im->file_size - st->stroff)
++				return;
++			const struct nlist64 *nl = (const void *)(im->file + st->symoff);
++			const char *strs = (const char *)(im->file + st->stroff);
++			for (u32_t j = 0; j < st->nsyms; j++) {
++				if ((nl[j].n_type & 0xe0) || !nl[j].n_value || nl[j].n_strx >= st->strsize)
++					continue;
++				if (x_str_bounded_eq(strs + nl[j].n_strx,
++						     st->strsize - nl[j].n_strx,
++						     "_fipspost_post_integrity")) {
++					u64_t fn_va;
++					if (!macho_va_to_loaded(im, nl[j].n_value, 12, &fn_va) || (fn_va & 3))
++						return;
++					u32_t *fn = (u32_t *)fn_va;
++					fn[0] = 0xd503245fU;	/* bti c */
++					fn[1] = 0x52800000U;	/* mov w0, #0 */
++					fn[2] = 0xd65f03c0U;	/* ret */
++					logkv("xnu: no-PAC patched _fipspost_post_integrity at", fn_va);
++					return;
++				}
++			}
++			return;
++		}
++		return;
++	}
++}
++
++static void nopac_patch_image(struct xnu_image *im)
++{
++	const struct mh64 *mh = (const void *)im->file;
++	const struct lc *l = (const void *)(im->file + sizeof(*mh));
++	const struct lc *end = (const void *)(im->file + sizeof(*mh) + mh->sizeofcmds);
++	struct pac_stub_pool stubs;
++	struct pac_rewrite_stats st = { 0 };
++	fki_u64 t0 = fki_counter();
++
++	nopac_find_stub_pool(im, &stubs);
++	if (im->filetype == MH_FILESET) {
++		u32_t fi = 0;
++		for (const struct lc *fl = l; fi < mh->ncmds && XNU_LC_OK(fl, end);
++		     fi++, fl = (const void *)((const char *)fl + fl->cmdsize)) {
++			if (fl->cmd != LC_FILESET_ENTRY || fl->cmdsize < sizeof(struct fileset_entry_lc))
++				continue;
++			const struct fileset_entry_lc *fe = (const void *)fl;
++			if (fe->fileoff > im->file_size || im->file_size - fe->fileoff < sizeof(*mh))
++				continue;
++			nopac_patch_macho_sections(im, (const void *)(im->file + fe->fileoff), &stubs, &st);
++		}
++	} else {
++		nopac_patch_macho_sections(im, mh, &stubs, &st);
++	}
++	nopac_patch_corecrypto_fips(im);
++	fki_icache_flush(im->vmlow + im->slide, im->vmhigh - im->vmlow);
++	fki_u64 dt = fki_counter() - t0;
++	fki_u64 freq = fki_counter_frequency();
++	u64_t us = freq ? (u64_t)(dt * 1000000ULL / freq) : 0;
++	logkv("xnu: no-PAC rewrite elapsed (us)", us);
++	logkv("xnu:   PAC data->nop", st.pac_data);
++	logkv("xnu:   PAC branch/ret->native", st.pac_branch);
++	logkv("xnu:   PACGA->eor", st.pac_ga);
++	logkv("xnu:   LDRAA/B->ldr", st.pac_ldra);
++	logkv("xnu:   APKey mrs/msr", st.pac_sysreg);
++	logkv("xnu:   LRCPC2->trampoline", st.lrcpc2_stub);
++	logkv("xnu:   unrewritable", st.unrewritable);
++}
++
+ static int enter_arm_init(struct boot_args_v2 *ba)
+ {
+ 	if (img.filetype == MH_FILESET) {
+@@ -2229,6 +2472,8 @@ static int enter_arm_init(struct boot_args_v2 *ba)
+ 	}
+ 	if (el0_mode)
+ 		el0_patch_image(&img);
++	if (!(fki_caps() & FKI_CAP_PAC))
++		nopac_patch_image(&img);
+ 	u64_t a_init = macho_sym(&img, "_arm_init"), a_hook = macho_sym(&img, "_linux64_hook"),
+ 	      a_slide = macho_sym(&img, "_linux64_slide"), a_el0 = macho_sym(&img, "_linux64_el0"),
+ 	      a_el0_caps = macho_sym(&img, "_linux64_el0_caps"),
