@@ -15,6 +15,8 @@ Non-HINT ARMv8.3+ instructions are rewritten 1:1 in-place (matching `SCTLR_EL1.E
 
 `include/pac_rewrite.h` is shared by `xnu.ko` (rewrites the kernel collection on load) and `tools/rewrite_macho_tree.c` (offline rewriter for macOS userspace Mach-O binaries).
 
+For unmodified third-party binaries (e.g. Nixpkgs `/nix/store` `aarch64-darwin` closures compiled for `apple-m1`), `xnu.ko` also installs a lightweight EL0 `UNDEF` fallback emulator covering `FEAT_LRCPC2` (`ldapur*`/`stlur*`), `FEAT_SHA3` (`eor3`/`bcax`/`rax1`/`xar`), and `FEAT_PAuth` so store binaries run unchanged without breaking content hashes.
+
 ## Build
 
 ```bash

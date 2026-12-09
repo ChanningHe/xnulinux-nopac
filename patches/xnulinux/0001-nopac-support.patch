@@ -49,7 +49,7 @@ index 710ed2c..b027349 100644
  	case 0: asm volatile(".arch_extension pauth\n\tpacia %0, %1" : "+r"(v) : "r"(disc)); break;
  	case 1: asm volatile(".arch_extension pauth\n\tpacib %0, %1" : "+r"(v) : "r"(disc)); break;
 diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
-index 8eec235..d4764b4 100644
+index 8eec235..9b53f79 100644
 --- a/xnu-ko/xnu_main.c
 +++ b/xnu-ko/xnu_main.c
 @@ -14,6 +14,7 @@
@@ -102,7 +102,37 @@ index 8eec235..d4764b4 100644
  	if (!is_auth) {
  		u64_t out = val;
  		if (key == LINUX64_PAC_KEY_IA)
-@@ -1983,7 +1998,8 @@ static void el0_patch_macho_sections(const struct xnu_image *im, const struct mh
+@@ -1639,6 +1654,9 @@ static void acct_report(void)
+ 	logs(buf);
+ }
+ 
++static volatile u64_t nopac_emu_lrcpc2, nopac_emu_sha3, nopac_emu_pac, nopac_emu_unhandled;
++static volatile u64_t nopac_emu_last_pc, nopac_emu_last_insn;
++
+ static int monitor_fn(void *arg)
+ {
+ 	static const struct { int i; const char *name; } dec[] = {
+@@ -1714,6 +1732,19 @@ static int monitor_fn(void *arg)
+ 		for (unsigned i = 0; i < sizeof(hex) / sizeof(hex[0]); i++) { put_str(&p, hex[i].name); put_hex(&p, xnu_dbg[hex[i].i]); }
+ 		*p = 0;
+ 		logs(buf);
++		if (nopac_emu_lrcpc2 || nopac_emu_sha3 || nopac_emu_pac || nopac_emu_unhandled) {
++			char eb[256]; char *ep = eb;
++			put_str(&ep, "xnu: el0_emu lrcpc2="); ep = put_dec(ep, nopac_emu_lrcpc2);
++			put_str(&ep, " sha3="); ep = put_dec(ep, nopac_emu_sha3);
++			put_str(&ep, " pac="); ep = put_dec(ep, nopac_emu_pac);
++			put_str(&ep, " unhandled="); ep = put_dec(ep, nopac_emu_unhandled);
++			if (nopac_emu_unhandled) {
++				put_str(&ep, " last_pc=0x"); put_hex(&ep, nopac_emu_last_pc);
++				put_str(&ep, " last_insn=0x"); put_hex(&ep, nopac_emu_last_insn);
++			}
++			*ep = 0;
++			logs(eb);
++		}
+ 		lines++;
+ 	}
+ 	return 0;
+@@ -1983,7 +2014,8 @@ static void el0_patch_macho_sections(const struct xnu_image *im, const struct mh
  			continue;
  		const struct sect64 *sc = (const void *)(s + 1);
  		for (u32_t si = 0; si < s->nsects; si++) {
@@ -112,7 +142,7 @@ index 8eec235..d4764b4 100644
  				continue;
  			if (!sc[si].size || sc[si].addr < s->vmaddr ||
  			    sc[si].addr - s->vmaddr > s->vmsize ||
-@@ -2209,6 +2225,233 @@ static void el0_patch_image(struct xnu_image *im)
+@@ -2209,6 +2241,563 @@ static void el0_patch_image(struct xnu_image *im)
  	}
  }
  
@@ -243,6 +273,335 @@ index 8eec235..d4764b4 100644
 +	nopac_find_stub_pool_in_mh(im, mh, stubs);
 +}
 +
++/*
++ * EL0 ARMv8.3/8.4-A undefined-instruction fallback emulator (runs in XNU EL1
++ * context before sleh_synchronous when hardware lacks FEAT_PAuth / LRCPC2 / SHA3).
++ * Allows unmodified aarch64-darwin /nix/store binaries (clang, LLVM, nix, swift)
++ * and freshly compiled checkPhase tests to run transparently on ARMv8.2-A CPUs.
++ */
++struct xnu_el0_frame {
++	u64_t x[31];
++	u64_t sp, pc, cpsr, esr, far;
++	u64_t neon[64]; /* q0..q31 (2x u64 little-endian per Q reg) */
++	u32_t fpsr, fpcr;
++	u64_t pad;
++};
++
++typedef int (*xnu_copyin_t)(u64_t uaddr, void *kaddr, u64_t len);
++typedef int (*xnu_copyout_t)(const void *kaddr, u64_t uaddr, u64_t len);
++
++static xnu_copyin_t nopac_copyin;
++static xnu_copyout_t nopac_copyout;
++
++static inline u64_t nopac_ror64(u64_t v, unsigned r)
++{
++	r &= 63U;
++	return r ? ((v >> r) | (v << (64U - r))) : v;
++}
++
++static inline u64_t nopac_rol64(u64_t v, unsigned r)
++{
++	r &= 63U;
++	return r ? ((v << r) | (v >> (64U - r))) : v;
++}
++
++static inline u64_t nopac_reg_get_sp(const struct xnu_el0_frame *f, unsigned r)
++{
++	return r == 31U ? f->sp : f->x[r];
++}
++
++static inline u64_t nopac_reg_get_zr(const struct xnu_el0_frame *f, unsigned r)
++{
++	return r == 31U ? 0ULL : f->x[r];
++}
++
++static inline void nopac_reg_set_zr(struct xnu_el0_frame *f, unsigned r, u64_t v)
++{
++	if (r < 31U)
++		f->x[r] = v;
++}
++
++static void __attribute__((no_sanitize("shadow-call-stack")))
++xnu_el0_undef_emu(struct xnu_el0_frame *f)
++{
++	u32_t w = 0;
++	u64_t ec = f->esr >> 26;
++
++	if (!nopac_copyin || !nopac_copyout)
++		return;
++	if (ec != 0ULL)
++		return;
++	if (nopac_copyin(f->pc, &w, 4) != 0)
++		return;
++
++	/* 1. FEAT_LRCPC2: LDAPUR* / STLUR* (size 01 1001 opc 0 imm9 00 Rn Rt) */
++	if ((w & 0x3f200c00U) == 0x19000000U) {
++		unsigned size = (w >> 30) & 3U;
++		unsigned opc  = (w >> 22) & 3U;
++		int imm9 = (int)((w >> 12) & 0x1ffU);
++		if (imm9 & 0x100) imm9 -= 0x200;
++		unsigned rn = (w >> 5) & 31U;
++		unsigned rt = w & 31U;
++		u64_t ea = nopac_reg_get_sp(f, rn) + (u64_t)(long long)imm9;
++		u64_t nbytes = 1ULL << size;
++
++		if (opc == 0U) {
++			/* STLUR* */
++			u64_t val = nopac_reg_get_zr(f, rt);
++			__asm__ volatile("dmb ish" ::: "memory");
++			if (nopac_copyout(&val, ea, nbytes) != 0)
++				return;
++		} else {
++			/* LDAPUR* (opc=1 unsigned, opc=2 sign-ext 64, opc=3 sign-ext 32) */
++			u64_t val = 0;
++			if (nopac_copyin(ea, &val, nbytes) != 0)
++				return;
++			__asm__ volatile("dmb ishld" ::: "memory");
++			if (opc == 2U) {
++				if (size == 0U) val = (u64_t)(long long)(signed char)(val & 0xffU);
++				else if (size == 1U) val = (u64_t)(long long)(short)(val & 0xffffU);
++				else if (size == 2U) val = (u64_t)(long long)(int)(val & 0xffffffffU);
++			} else if (opc == 3U) {
++				if (size == 0U) val = (u64_t)(u32_t)(int)(signed char)(val & 0xffU);
++				else if (size == 1U) val = (u64_t)(u32_t)(int)(short)(val & 0xffffU);
++			}
++			nopac_reg_set_zr(f, rt, val);
++		}
++		f->pc += 4ULL;
++		f->esr = 0xdead0001ULL;
++		__atomic_add_fetch(&nopac_emu_lrcpc2, 1, __ATOMIC_RELAXED);
++		return;
++	}
++
++	/* 2. FEAT_SHA3: EOR3 / BCAX / RAX1 / XAR */
++	if ((w & 0xff000000U) == 0xce000000U) {
++		unsigned rm = (w >> 16) & 31U;
++		unsigned ra = (w >> 10) & 31U;
++		unsigned rn = (w >> 5) & 31U;
++		unsigned rd = w & 31U;
++		if ((w & 0xffe08000U) == 0xce000000U) {
++			/* EOR3 Vd.16b, Vn.16b, Vm.16b, Va.16b */
++			f->neon[rd * 2 + 0] = f->neon[rn * 2 + 0] ^ f->neon[rm * 2 + 0] ^ f->neon[ra * 2 + 0];
++			f->neon[rd * 2 + 1] = f->neon[rn * 2 + 1] ^ f->neon[rm * 2 + 1] ^ f->neon[ra * 2 + 1];
++		} else if ((w & 0xffe08000U) == 0xce200000U) {
++			/* BCAX Vd.16b, Vn.16b, Vm.16b, Va.16b */
++			f->neon[rd * 2 + 0] = f->neon[rn * 2 + 0] ^ (f->neon[rm * 2 + 0] & ~f->neon[ra * 2 + 0]);
++			f->neon[rd * 2 + 1] = f->neon[rn * 2 + 1] ^ (f->neon[rm * 2 + 1] & ~f->neon[ra * 2 + 1]);
++		} else if ((w & 0xffe0fc00U) == 0xce608c00U) {
++			/* RAX1 Vd.2d, Vn.2d, Vm.2d */
++			f->neon[rd * 2 + 0] = f->neon[rn * 2 + 0] ^ nopac_rol64(f->neon[rm * 2 + 0], 1);
++			f->neon[rd * 2 + 1] = f->neon[rn * 2 + 1] ^ nopac_rol64(f->neon[rm * 2 + 1], 1);
++		} else if ((w & 0xffe00000U) == 0xce800000U) {
++			/* XAR Vd.2d, Vn.2d, Vm.2d, #imm6 */
++			unsigned imm6 = (w >> 10) & 63U;
++			f->neon[rd * 2 + 0] = nopac_ror64(f->neon[rn * 2 + 0] ^ f->neon[rm * 2 + 0], imm6);
++			f->neon[rd * 2 + 1] = nopac_ror64(f->neon[rn * 2 + 1] ^ f->neon[rm * 2 + 1], imm6);
++		} else {
++			goto unhandled;
++		}
++		f->pc += 4ULL;
++		f->esr = 0xdead0001ULL;
++		__atomic_add_fetch(&nopac_emu_sha3, 1, __ATOMIC_RELAXED);
++		return;
++	}
++
++	/* 3. FEAT_PAuth fallback for unrewritten /nix/store or JIT code */
++	if ((w & 0xffff0000U) == 0xdac10000U) {
++		unsigned op = (w >> 10) & 0x3fU;
++		unsigned rn = (w >> 5) & 31U;
++		if (op <= 0x07U || (op >= 0x08U && op <= 0x17U && rn == 31U)) {
++			f->pc += 4ULL;
++			f->esr = 0xdead0001ULL;
++			__atomic_add_fetch(&nopac_emu_pac, 1, __ATOMIC_RELAXED);
++			return;
++		}
++	}
++	if ((w & 0xffe0fc00U) == 0x9ac03000U) {
++		unsigned rm = (w >> 16) & 31U;
++		unsigned rn = (w >> 5) & 31U;
++		unsigned rd = w & 31U;
++		/* In ARMv8.3-A PACGA: Rn=31 is XZR, Rm=31 is SP */
++		nopac_reg_set_zr(f, rd, nopac_reg_get_zr(f, rn) ^ nopac_ror64(nopac_reg_get_sp(f, rm), 13));
++		f->pc += 4ULL;
++		f->esr = 0xdead0001ULL;
++		__atomic_add_fetch(&nopac_emu_pac, 1, __ATOMIC_RELAXED);
++		return;
++	}
++	if ((w & 0xfe1ff000U) == 0xd61f0000U) {
++		unsigned z   = (w >> 24) & 1U;
++		unsigned opc = (w >> 21) & 7U;
++		unsigned op2 = (w >> 16) & 31U;
++		unsigned op3 = (w >> 10) & 63U;
++		unsigned rn  = (w >> 5) & 31U;
++		unsigned rm  = w & 31U;
++		if (op2 == 31U && (op3 & 0x3eU) == 0x02U) {
++			if (opc == 0U && (z == 1U || rm == 31U)) {
++				f->pc = nopac_reg_get_zr(f, rn);
++			} else if (opc == 1U && (z == 1U || rm == 31U)) {
++				u64_t target = nopac_reg_get_zr(f, rn);
++				f->x[30] = f->pc + 4ULL;
++				f->pc = target;
++			} else if (opc == 2U && z == 0U && rn == 31U && rm == 31U) {
++				f->pc = f->x[30];
++			} else {
++				goto unhandled;
++			}
++			f->esr = 0xdead0001ULL;
++			__atomic_add_fetch(&nopac_emu_pac, 1, __ATOMIC_RELAXED);
++			return;
++		}
++	}
++	if ((w & 0xff200400U) == 0xf8200400U) {
++		unsigned s    = (w >> 22) & 1U;
++		unsigned imm9 = (w >> 12) & 0x1ffU;
++		unsigned wb   = (w >> 11) & 1U;
++		unsigned rn   = (w >> 5) & 31U;
++		unsigned rt   = w & 31U;
++		int simm10 = (int)((s << 9) | imm9);
++		if (s) simm10 -= 1024;
++		u64_t ea = nopac_reg_get_sp(f, rn) + (u64_t)(long long)(simm10 * 8);
++		u64_t val = 0;
++		if (nopac_copyin(ea, &val, 8) != 0)
++			return;
++		nopac_reg_set_zr(f, rt, val);
++		if (wb) {
++			if (rn == 31U) f->sp = ea;
++			else f->x[rn] = ea;
++		}
++		f->pc += 4ULL;
++		f->esr = 0xdead0001ULL;
++		__atomic_add_fetch(&nopac_emu_pac, 1, __ATOMIC_RELAXED);
++		return;
++	}
++
++unhandled:
++	nopac_emu_last_pc = f->pc;
++	nopac_emu_last_insn = w;
++	__atomic_add_fetch(&nopac_emu_unhandled, 1, __ATOMIC_RELAXED);
++}
++
++static u64_t nopac_find_kernel_sym(const struct xnu_image *im, const char *name)
++{
++	const struct mh64 *kmh = (const void *)im->file;
++	if (im->filetype == MH_FILESET) {
++		const struct lc *l = (const void *)(im->file + sizeof(*kmh));
++		const struct lc *end = (const void *)(im->file + sizeof(*kmh) + kmh->sizeofcmds);
++		kmh = 0;
++		for (u32_t fi = 0; fi < ((const struct mh64 *)im->file)->ncmds && XNU_LC_OK(l, end);
++		     fi++, l = (const void *)((const char *)l + l->cmdsize)) {
++			if (l->cmd != LC_FILESET_ENTRY || l->cmdsize < sizeof(struct fileset_entry_lc))
++				continue;
++			const struct fileset_entry_lc *fe = (const void *)l;
++			if (fe->entry_id < fe->cmdsize &&
++			    x_str_bounded_eq((const char *)fe + fe->entry_id,
++					     fe->cmdsize - fe->entry_id,
++					     "com.apple.kernel") &&
++			    fe->fileoff <= im->file_size &&
++			    im->file_size - fe->fileoff >= sizeof(*kmh)) {
++				kmh = (const void *)(im->file + fe->fileoff);
++				break;
++			}
++		}
++	}
++	if (!kmh || kmh->magic != MH_MAGIC_64)
++		return 0;
++	const struct lc *cl = (const void *)(kmh + 1);
++	const struct lc *cend = (const void *)((const char *)cl + kmh->sizeofcmds);
++	for (u32_t ci = 0; ci < kmh->ncmds && XNU_LC_OK(cl, cend);
++	     ci++, cl = (const void *)((const char *)cl + cl->cmdsize)) {
++		if (cl->cmd != LC_SYMTAB || cl->cmdsize < sizeof(struct symtab_lc))
++			continue;
++		const struct symtab_lc *st = (const void *)cl;
++		if ((u64_t)st->symoff > im->file_size ||
++		    (u64_t)st->nsyms > (im->file_size - st->symoff) / sizeof(struct nlist64) ||
++		    (u64_t)st->stroff > im->file_size ||
++		    (u64_t)st->strsize > im->file_size - st->stroff)
++			return 0;
++		const struct nlist64 *nl = (const void *)(im->file + st->symoff);
++		const char *strs = (const char *)(im->file + st->stroff);
++		for (u32_t j = 0; j < st->nsyms; j++) {
++			if ((nl[j].n_type & 0xe0) || !nl[j].n_value || nl[j].n_strx >= st->strsize)
++				continue;
++			if (x_str_bounded_eq(strs + nl[j].n_strx, st->strsize - nl[j].n_strx, name)) {
++				u64_t va = 0;
++				if (macho_va_to_loaded(im, nl[j].n_value, 4, &va))
++					return va;
++				return 0;
++			}
++		}
++		return 0;
++	}
++	return 0;
++}
++
++static void nopac_hook_el0_undef(const struct xnu_image *im, struct pac_stub_pool *stubs)
++{
++	u64_t exc_va  = nopac_find_kernel_sym(im, "_linux64_el0_exception");
++	u64_t sleh_va = nopac_find_kernel_sym(im, "_sleh_synchronous");
++	u64_t cin_va  = nopac_find_kernel_sym(im, "_copyin");
++	u64_t cout_va = nopac_find_kernel_sym(im, "_copyout");
++
++	if (!exc_va || !sleh_va || !cin_va || !cout_va || !stubs || !stubs->start)
++		return;
++	if (*(u32_t *)exc_va != 0xd503237fU || *(u32_t *)sleh_va != 0xd503237fU)
++		return;
++
++	/* Align stub cursor to 8 bytes for 64-bit literal pool */
++	if ((stubs->cur - stubs->start) & 1)
++		stubs->cur++;
++	if (stubs->cur + 18 > stubs->end)
++		return;
++
++	nopac_copyin = (xnu_copyin_t)cin_va;
++	nopac_copyout = (xnu_copyout_t)cout_va;
++	nopac_emu_lrcpc2 = nopac_emu_sha3 = nopac_emu_pac = nopac_emu_unhandled = 0;
++
++	/* Stub 1: _linux64_el0_exception + 0 -> check ESR_EC==0 or 0x3c, call xnu_el0_undef_emu(f) */
++	if (stubs->cur + 20 > stubs->end)
++		return;
++	u64_t s1_va = stubs->base_va + (u64_t)((stubs->cur - stubs->start) * 4);
++	u64_t emu_fn = (u64_t)(unsigned long)&xnu_el0_undef_emu;
++	pac_u32 b_to_s1 = 0, b_exc_back = 0;
++	if (!pac_encode_b(exc_va, s1_va, &b_to_s1) ||
++	    !pac_encode_b(s1_va + 10 * 4, exc_va + 4, &b_exc_back))
++		return;
++
++	stubs->cur[0]  = 0xf9408809U; /* ldr  x9, [x0, #272]  (f->esr) */
++	stubs->cur[1]  = 0xd35afd2aU; /* lsr  x10, x9, #26    (ESR_EC) */
++	stubs->cur[2]  = 0xb400006aU; /* cbz  x10, [5]        (EC==0 -> call) */
++	stubs->cur[3]  = 0xf100f15fU; /* cmp  x10, #0x3c      (BRK64) */
++	stubs->cur[4]  = 0x540000c1U; /* b.ne [10]            (skip) */
++	stubs->cur[5]  = 0xa9bf7be0U; /* stp  x0, x30, [sp, #-16]! */
++	stubs->cur[6]  = 0x580000d0U; /* ldr  x16, [12] */
++	stubs->cur[7]  = 0xd63f0200U; /* blr  x16 */
++	stubs->cur[8]  = 0xa8c17be0U; /* ldp  x0, x30, [sp], #16 */
++	stubs->cur[9]  = PAC_INSN_NOP;
++	stubs->cur[10] = b_exc_back;  /* b    _linux64_el0_exception + 4 */
++	stubs->cur[11] = PAC_INSN_NOP;
++	stubs->cur[12] = (u32_t)(emu_fn & 0xffffffffULL);
++	stubs->cur[13] = (u32_t)(emu_fn >> 32);
++	stubs->cur += 14;
++
++	/* Stub 2: _sleh_synchronous + 0 -> if w1 == 0xdead0001 return immediately */
++	u64_t s2_va = stubs->base_va + (u64_t)((stubs->cur - stubs->start) * 4);
++	pac_u32 b_to_s2 = 0, b_sleh_back = 0;
++	if (!pac_encode_b(sleh_va, s2_va, &b_to_s2) ||
++	    !pac_encode_b(s2_va + 5 * 4, sleh_va + 4, &b_sleh_back))
++		return;
++
++	stubs->cur[0] = 0x52800029U; /* movz w9, #0x0001 */
++	stubs->cur[1] = 0x72bbd5a9U; /* movk w9, #0xdead, lsl #16 */
++	stubs->cur[2] = 0x6b09003fU; /* cmp  w1, w9 */
++	stubs->cur[3] = 0x54000041U; /* b.ne [5] */
++	stubs->cur[4] = PAC_INSN_RET;
++	stubs->cur[5] = b_sleh_back; /* b    _sleh_synchronous + 4 */
++	stubs->cur += 6;
++
++	*(u32_t *)exc_va = b_to_s1;
++	*(u32_t *)sleh_va = b_to_s2;
++	logkv("xnu: installed EL0 ARMv8.3/8.4 UNDEF emulator at", s1_va);
++}
++
 +static void nopac_patch_corecrypto_fips(const struct xnu_image *im)
 +{
 +	if (im->filetype != MH_FILESET)
@@ -329,6 +688,7 @@ index 8eec235..d4764b4 100644
 +		nopac_patch_macho_sections(im, mh, &stubs, &st);
 +	}
 +	nopac_patch_corecrypto_fips(im);
++	nopac_hook_el0_undef(im, &stubs);
 +	fki_icache_flush(im->vmlow + im->slide, im->vmhigh - im->vmlow);
 +	fki_u64 dt = fki_counter() - t0;
 +	fki_u64 freq = fki_counter_frequency();
@@ -346,7 +706,7 @@ index 8eec235..d4764b4 100644
  static int enter_arm_init(struct boot_args_v2 *ba)
  {
  	if (img.filetype == MH_FILESET) {
-@@ -2229,6 +2472,8 @@ static int enter_arm_init(struct boot_args_v2 *ba)
+@@ -2229,6 +2818,8 @@ static int enter_arm_init(struct boot_args_v2 *ba)
  	}
  	if (el0_mode)
  		el0_patch_image(&img);

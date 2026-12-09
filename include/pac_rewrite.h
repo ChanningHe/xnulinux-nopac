@@ -74,13 +74,13 @@ static inline int pac_rewrite_insn(pac_u32 w, pac_u64 pc_va,
 		return 0;
 	}
 
-	/* 2. PACGA Xd, Xn, Xm */
+	/* 2. PACGA Xd, Xn, Xm (in ARMv8.3-A: Rn=31 is XZR, Rm=31 is SP) */
 	if ((w & 0xffe0fc00U) == 0x9ac03000U) {
 		pac_u32 rm = (w >> 16) & 0x1fU;
 		pac_u32 rn = (w >> 5) & 0x1fU;
 		pac_u32 rd = w & 0x1fU;
-		if (rn != 31U && rm != 31U) {
-			*out_w = 0xcac03400U | (rm << 16) | (rn << 5) | rd; /* eor Xd, Xn, Xm, ror #13 */
+		if (rm != 31U) {
+			*out_w = 0xcac03400U | (rm << 16) | (rn << 5) | rd; /* eor Xd, Xn/xzr, Xm, ror #13 */
 			if (st) st->pac_ga++;
 			return 1;
 		}
