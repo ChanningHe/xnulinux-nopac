@@ -20,7 +20,10 @@
         pname = "xnulinux-nopac-src";
         version = "1d2af51";
         src = xnulinux;
-        patches = [ ./patches/xnulinux/0001-nopac-support.patch ];
+        patches = [
+          ./patches/xnulinux/0001-nopac-support.patch
+          ./patches/xnulinux/0002-event-driven-net.patch
+        ];
         postPatch = ''
           cp ${./include/pac_rewrite.h} xnu-ko/pac_rewrite.h
         '';

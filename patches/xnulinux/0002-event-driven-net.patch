@@ -1,0 +1,330 @@
+diff -ruN a/fki-ko/fki_common.c b/fki-ko/fki_common.c
+--- a/fki-ko/fki_common.c	2026-12-10 14:19:42.543011107 +0900
++++ b/fki-ko/fki_common.c	2026-12-10 14:19:42.543011107 +0900
+@@ -331,20 +331,29 @@
+ 
+ static netdev_tx_t fki_net_xmit(struct sk_buff *skb, struct net_device *dev)
+ {
+-	int first = fki_cpu_map(0);	/* the foreign kernel's first CPU: Linux's CPU 0, or the first of cpu_list */
+-	struct task_struct *t;
++	unsigned long flags;
++	bool was_empty;
+ 
++	spin_lock_irqsave(&fki_net_rxq.lock, flags);
+ 	if (skb_queue_len(&fki_net_rxq) >= FKI_NET_QLEN) {
++		spin_unlock_irqrestore(&fki_net_rxq.lock, flags);
+ 		dev->stats.tx_dropped++;
+ 		dev_kfree_skb_any(skb);
+ 		return NETDEV_TX_OK;
+ 	}
+ 	dev->stats.tx_packets++;
+ 	dev->stats.tx_bytes += skb->len;
+-	skb_queue_tail(&fki_net_rxq, skb);
+-	t = first >= 0 && first < nr_cpu_ids ? READ_ONCE(fki_idle_task[first]) : NULL;
+-	if (t)
+-		wake_up_process(t);	/* the foreign kernel's first CPU is idle: let it see the frame now */
++	was_empty = skb_queue_empty(&fki_net_rxq);
++	__skb_queue_tail(&fki_net_rxq, skb);
++	spin_unlock_irqrestore(&fki_net_rxq.lock, flags);
++	if (was_empty) {
++		fki_event_raise(FKI_EVENT_NET);
++	} else {
++		int first = fki_cpu_map(0);
++		struct task_struct *t = first >= 0 && first < nr_cpu_ids ? READ_ONCE(fki_idle_task[first]) : NULL;
++		if (t)
++			wake_up_process(t);
++	}
+ 	return NETDEV_TX_OK;
+ }
+ 
+diff -ruN a/fki-ko/fki.h b/fki-ko/fki.h
+--- a/fki-ko/fki.h	2026-12-10 14:19:42.543011107 +0900
++++ b/fki-ko/fki.h	2026-12-10 14:19:42.543011107 +0900
+@@ -268,6 +268,7 @@
+  * behind it.
+  */
+ #define FKI_EVENT_CHAN(n) (1U << (n))
++#define FKI_EVENT_NET     (1U << 2)
+ unsigned int fki_events(void);
+ #ifdef __cplusplus
+ }
+diff -ruN a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
+--- a/xnu-ko/xnu_main.c	2026-12-10 14:19:42.543011107 +0900
++++ b/xnu-ko/xnu_main.c	2026-12-10 14:19:42.547011124 +0900
+@@ -170,6 +170,9 @@
+ #define CONSOLE_CHAN 0
+ static int console_open;
+ static volatile unsigned int xnu_chans;
++static int evnet = 1;
++module_param(evnet, int, 0444);
++static volatile int xnu_net_event_open;
+ /*
+  * The host's events for XNU (fki_events()): at the return of every call on XNU's CPU 0, the events of XNU's channels
+  * go into its linux64_host_events and that CPU's linux64_ipi_pending word is set (linux64_abi.h).
+@@ -646,15 +649,18 @@
+  */
+ static void host_events_post(unsigned slot)
+ {
+-	unsigned int ev;
++	unsigned int ev, xnu_ev;
+ 
+ 	if (linux_cpu_of_slot[slot] != 0)
+ 		return;
+-	ev = fki_events() & xnu_chans;	/* taken whatever they are: fki_idle_until() does not sleep on one that is pending */
+-	if (!ev || !xnu_host_events)
++	ev = fki_events();	/* taken whatever they are: fki_idle_until() does not sleep on one that is pending */
++	xnu_ev = ev & xnu_chans;
++	if ((ev & FKI_EVENT_NET) && xnu_net_event_open)
++		xnu_ev |= LINUX64_EVENT_CHAN(0);
++	if (!xnu_ev || !xnu_host_events)
+ 		return;
+ 	/* XNU takes the events on whichever of its CPUs gets to them first (an exchange with 0): or them in, in one step */
+-	__atomic_fetch_or(xnu_host_events, ev, __ATOMIC_RELEASE);
++	__atomic_fetch_or(xnu_host_events, xnu_ev, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&xnu_ipi_pending[slot], 1, __ATOMIC_RELEASE);
+ }
+ 
+@@ -683,6 +689,21 @@
+ 
+ 	if (n >= FKI_CHANNELS)
+ 		return -19;
++	if (n == CONSOLE_CHAN && evnet) {
++		/* Console input is polled separately via LINUX64_CALL_CONSOLE_READ; reuse XNU channel-0
++		 * event slot as an event-only RX trigger for event-driven XnuEthernet. */
++		if (q->op == LINUX64_CHAN_OP_OPEN) {
++			if (xnu_net_event_open)
++				return -16;
++			xnu_net_event_open = 1;
++			return 0;
++		}
++		if (q->op == LINUX64_CHAN_OP_CLOSE) {
++			xnu_net_event_open = 0;
++			return 0;
++		}
++		return -9;
++	}
+ 	bit = 1U << n;
+ 	if (q->op == LINUX64_CHAN_OP_OPEN) {
+ 		if (xnu_chans & bit)
+@@ -716,6 +737,7 @@
+ /* The run is over, or the module goes: XNU's ends close (their devices read the end of the stream) */
+ static void xnu_chans_close(void)
+ {
++	xnu_net_event_open = 0;
+ 	for (unsigned int n = 0; n < FKI_CHANNELS; n++)
+ 		if (xnu_chans & (1U << n)) {
+ 			fki_chan_close(n);
+@@ -1655,6 +1677,7 @@
+ }
+ 
+ static volatile u64_t nopac_emu_lrcpc2, nopac_emu_sha3, nopac_emu_pac, nopac_emu_unhandled;
++static volatile u64_t evnet_events_fired, evnet_safety_drains;
+ static volatile u64_t nopac_emu_last_pc, nopac_emu_last_insn;
+ 
+ static int monitor_fn(void *arg)
+@@ -1732,6 +1755,13 @@
+ 		for (unsigned i = 0; i < sizeof(hex) / sizeof(hex[0]); i++) { put_str(&p, hex[i].name); put_hex(&p, xnu_dbg[hex[i].i]); }
+ 		*p = 0;
+ 		logs(buf);
++		if (evnet_events_fired || evnet_safety_drains) {
++			char nb[128]; char *np = nb;
++			put_str(&np, "xnu: evnet events="); np = put_dec(np, evnet_events_fired);
++			put_str(&np, " safety="); np = put_dec(np, evnet_safety_drains);
++			*np = 0;
++			logs(nb);
++		}
+ 		if (nopac_emu_lrcpc2 || nopac_emu_sha3 || nopac_emu_pac || nopac_emu_unhandled) {
+ 			char eb[256]; char *ep = eb;
+ 			put_str(&ep, "xnu: el0_emu lrcpc2="); ep = put_dec(ep, nopac_emu_lrcpc2);
+@@ -2798,6 +2828,182 @@
+ 	logkv("xnu:   unrewritable", st.unrewritable);
+ }
+ 
++typedef void (*xnu_evnet_poll_rx_t)(void *self);
++typedef void *(*xnu_iolock_alloc_t)(void);
++typedef void (*xnu_iolock_op_t)(void *lock);
++typedef void (*xnu_iosleep_t)(unsigned int ms);
++typedef int (*xnu_chan_open_t)(unsigned int chan, void (*handler)(void *), void *arg);
++
++static xnu_evnet_poll_rx_t evnet_poll_rx;
++static xnu_iolock_alloc_t  evnet_iolock_alloc;
++static xnu_iolock_op_t     evnet_iolock_lock;
++static xnu_iolock_op_t     evnet_iolock_unlock;
++static xnu_iosleep_t       evnet_iosleep;
++static xnu_chan_open_t     evnet_chan_open;
++static void               *evnet_rx_lock;
++static int                 evnet_has_pac;
++
++static __attribute__((no_stack_protector, target("branch-protection=none")))
++void xnu_evnet_drain(void *self)
++{
++	void *lock = evnet_rx_lock;
++	if (!lock || !evnet_poll_rx)
++		return;
++	evnet_iolock_lock(lock);
++	for (int iter = 0; iter < 64; iter++) {
++		evnet_poll_rx(self);
++		if (fki_net_pending() <= 0)
++			break;
++	}
++	evnet_iolock_unlock(lock);
++}
++
++static __attribute__((no_stack_protector, target("branch-protection=none")))
++void xnu_evnet_handler(void *self)
++{
++	__atomic_add_fetch(&evnet_events_fired, 1, __ATOMIC_RELAXED);
++	xnu_evnet_drain(self);
++}
++
++static __attribute__((no_stack_protector, target("branch-protection=none")))
++void xnu_evnet_thread(void *self, int wait_result)
++{
++	(void)wait_result;
++	evnet_rx_lock = evnet_iolock_alloc();
++	if (evnet_rx_lock && evnet_chan_open) {
++		void (*handler)(void *) = xnu_evnet_handler;
++		if (evnet_has_pac) {
++			u64_t p = (u64_t)(unsigned long)handler;
++			u64_t disc = 0x2abe;
++			asm volatile(".arch_extension pauth\n\tpacia %0, %1" : "+r"(p) : "r"(disc));
++			handler = (void (*)(void *))(unsigned long)p;
++		}
++		if (evnet_chan_open(0, handler, self) == 0) {
++			xnu_evnet_drain(self);
++			for (;;) {
++				evnet_iosleep(50);
++				if (fki_net_pending() > 0) {
++					__atomic_add_fetch(&evnet_safety_drains, 1, __ATOMIC_RELAXED);
++					xnu_evnet_drain(self);
++				}
++			}
++		}
++	}
++	/* Fallback if registration failed */
++	for (;;) {
++		evnet_poll_rx(self);
++		evnet_iosleep(1);
++	}
++}
++
++static void xnu_patch_evnet(const struct xnu_image *im)
++{
++	if (im->filetype != MH_FILESET)
++		return;
++	u64_t iosleep_va     = nopac_find_kernel_sym(im, "_IOSleep");
++	u64_t iolock_alloc   = nopac_find_kernel_sym(im, "_IOLockAlloc");
++	u64_t iolock_lock    = nopac_find_kernel_sym(im, "_IOLockLock");
++	u64_t iolock_unlock  = nopac_find_kernel_sym(im, "_IOLockUnlock");
++	u64_t chan_open_va   = nopac_find_kernel_sym(im, "_linux64_chan_open");
++	if (!iosleep_va || !iolock_alloc || !iolock_lock || !iolock_unlock || !chan_open_va)
++		return;
++
++	const struct mh64 *mh = (const void *)im->file;
++	const struct lc *l = (const void *)(im->file + sizeof(*mh));
++	const struct lc *end = (const void *)(im->file + sizeof(*mh) + mh->sizeofcmds);
++	for (u32_t fi = 0; fi < mh->ncmds && XNU_LC_OK(l, end);
++	     fi++, l = (const void *)((const char *)l + l->cmdsize)) {
++		if (l->cmd != LC_FILESET_ENTRY || l->cmdsize < sizeof(struct fileset_entry_lc))
++			continue;
++		const struct fileset_entry_lc *fe = (const void *)l;
++		if (fe->entry_id >= fe->cmdsize ||
++		    !x_str_bounded_eq((const char *)fe + fe->entry_id,
++				      fe->cmdsize - fe->entry_id,
++				      "org.xnulinux.driver.XnuEthernet"))
++			continue;
++		if (fe->fileoff > im->file_size || im->file_size - fe->fileoff < sizeof(*mh))
++			return;
++		const struct mh64 *emh = (const void *)(im->file + fe->fileoff);
++		if (emh->magic != MH_MAGIC_64 ||
++		    emh->sizeofcmds > im->file_size - fe->fileoff - sizeof(*emh) ||
++		    emh->ncmds > emh->sizeofcmds / sizeof(struct lc))
++			return;
++		const struct lc *cl = (const void *)(emh + 1);
++		const struct lc *cend = (const void *)((const char *)cl + emh->sizeofcmds);
++		for (u32_t ci = 0; ci < emh->ncmds && XNU_LC_OK(cl, cend);
++		     ci++, cl = (const void *)((const char *)cl + cl->cmdsize)) {
++			if (cl->cmd != LC_SEGMENT_64 || cl->cmdsize < sizeof(struct seg64))
++				continue;
++			const struct seg64 *s = (const void *)cl;
++			if (!(s->initprot & 4) || x_strncmp(s->segname, "__TEXT_EXEC", 16) != 0)
++				continue;
++			u64_t sec_va = 0;
++			if (!macho_va_to_loaded(im, s->vmaddr, s->vmsize, &sec_va) || (sec_va & 3))
++				return;
++			u32_t *ins = (u32_t *)sec_va;
++			u64_t cnt = s->vmsize / 4;
++			for (u64_t i = 4; i + 2 < cnt; i++) {
++				if ((ins[i] >> 26) != 0x25U)
++					continue;
++				long long imm = (long long)((int)(ins[i] << 6)) >> 6;
++				u64_t va = sec_va + i * 4;
++				if ((u64_t)((long long)va + imm * 4) != iosleep_va)
++					continue;
++				if (ins[i - 1] != 0x52800020U || ins[i + 1] != 0xaa1303e0U || (ins[i + 2] >> 26) != 0x25U)
++					continue;
++				long long rx_imm = (long long)((int)(ins[i + 2] << 6)) >> 6;
++				u64_t poll_rx_va = (u64_t)((long long)(va + 8) + rx_imm * 4);
++				if (poll_rx_va < sec_va || poll_rx_va >= sec_va + s->vmsize)
++					continue;
++				u64_t poll_thread_va = 0;
++				for (u64_t back = 2; back <= 20 && back <= i; back++) {
++					u64_t k = i - back;
++					if (ins[k] == 0xa9bd57f6U && k > 0 &&
++					    (ins[k - 1] == 0xd503237fU || ins[k - 1] == 0xd503201fU || ins[k - 1] == 0xd503245fU)) {
++						poll_thread_va = sec_va + (k - 1) * 4;
++						break;
++					}
++				}
++				if (!poll_thread_va || poll_thread_va + 24 > va)
++					continue;
++
++				evnet_poll_rx       = (xnu_evnet_poll_rx_t)poll_rx_va;
++				evnet_iolock_alloc  = (xnu_iolock_alloc_t)iolock_alloc;
++				evnet_iolock_lock   = (xnu_iolock_op_t)iolock_lock;
++				evnet_iolock_unlock = (xnu_iolock_op_t)iolock_unlock;
++				evnet_iosleep       = (xnu_iosleep_t)iosleep_va;
++				evnet_chan_open     = (xnu_chan_open_t)chan_open_va;
++				evnet_rx_lock       = 0;
++				evnet_has_pac       = (fki_caps() & FKI_CAP_PAC) != 0;
++				evnet_events_fired  = 0;
++				evnet_safety_drains = 0;
++
++				u32_t *p = (u32_t *)poll_thread_va;
++				u64_t target = (u64_t)(unsigned long)&xnu_evnet_thread;
++				if ((poll_thread_va & 7) == 4) {
++					p[0] = 0xd503245fU; /* bti c */
++					p[1] = 0x58000050U; /* ldr x16, .+8 (8-byte aligned p[3..4]) */
++					p[2] = 0xd61f0200U; /* br  x16 */
++					p[3] = (u32_t)(target & 0xffffffffULL);
++					p[4] = (u32_t)(target >> 32);
++				} else {
++					p[0] = 0xd503245fU; /* bti c */
++					p[1] = 0xd503201fU; /* nop */
++					p[2] = 0x58000050U; /* ldr x16, .+8 (8-byte aligned p[4..5]) */
++					p[3] = 0xd61f0200U; /* br  x16 */
++					p[4] = (u32_t)(target & 0xffffffffULL);
++					p[5] = (u32_t)(target >> 32);
++				}
++				fki_icache_flush(poll_thread_va, 24);
++				logkv("xnu: installed event-driven XnuEthernet RX hook at", poll_thread_va);
++				logkv("xnu:   XnuEthernet::pollReceive at", poll_rx_va);
++				return;
++			}
++		}
++		return;
++	}
++}
++
+ static int enter_arm_init(struct boot_args_v2 *ba)
+ {
+ 	if (img.filetype == MH_FILESET) {
+@@ -2820,6 +3026,8 @@
+ 		el0_patch_image(&img);
+ 	if (!(fki_caps() & FKI_CAP_PAC))
+ 		nopac_patch_image(&img);
++	if (evnet)
++		xnu_patch_evnet(&img);
+ 	u64_t a_init = macho_sym(&img, "_arm_init"), a_hook = macho_sym(&img, "_linux64_hook"),
+ 	      a_slide = macho_sym(&img, "_linux64_slide"), a_el0 = macho_sym(&img, "_linux64_el0"),
+ 	      a_el0_caps = macho_sym(&img, "_linux64_el0_caps"),
