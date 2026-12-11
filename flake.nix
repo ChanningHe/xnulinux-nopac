@@ -73,6 +73,27 @@
         '';
       };
 
+      rewriteDyldCache = pkgs.stdenv.mkDerivation {
+        pname = "rewrite-dyld-cache";
+        version = "0.1.0";
+        src = ./.;
+        buildPhase = ''
+          $CC -O2 -Wall -Wextra -Werror -Iinclude -o rewrite_dyld_cache tools/rewrite_dyld_cache.c
+        '';
+        installPhase = ''
+          mkdir -p "$out/bin"
+          cp rewrite_dyld_cache "$out/bin/rewrite-dyld-cache"
+        '';
+      };
+
+      rewriteDyldCacheFixture = pkgs.runCommand "rewrite-dyld-cache-fixture" {
+        nativeBuildInputs = [ pkgs.python3 ];
+      } ''
+        mkdir work
+        python3 -I ${./tests/dyld_cache_fixture.py} ${rewriteDyldCache}/bin/rewrite-dyld-cache "$PWD/work"
+        touch "$out"
+      '';
+
       scanPac = pkgs.writeScriptBin "scan-pac" ''
         #!${pkgs.python3}/bin/python3
         ${builtins.readFile ./tools/scan_pac.py}
@@ -126,6 +147,7 @@
       packages.${system} = {
         default = rewriteMachoTree;
         rewrite-macho-tree = rewriteMachoTree;
+        rewrite-dyld-cache = rewriteDyldCache;
         scan-pac = scanPac;
         bench-pac = benchPac;
         cpu-bench = cpuBench;
@@ -135,7 +157,8 @@
       };
 
       checks.${system} = {
-        inherit rewriteMachoTree benchPac cpuBench zlibBench;
+        inherit rewriteMachoTree rewriteDyldCache benchPac cpuBench zlibBench;
+        rewrite-dyld-cache-fixture = rewriteDyldCacheFixture;
         xnulinux-kmods = mkXnulinuxKmods { };
       };
 

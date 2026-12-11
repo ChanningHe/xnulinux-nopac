@@ -31,6 +31,17 @@ To scan or rewrite an extracted macOS root directory:
 ./result/bin/rewrite-macho-tree /path/to/macos-root
 ```
 
+To rewrite a split dyld shared cache in place (`nix build .#rewrite-dyld-cache`). Subcaches come from the main file's header. Only image code sections (minus `LC_DATA_IN_CODE`) and the exact `adrp x17; add x17; ldr x16, [x17]; braa x16, x17` auth stubs in stub-text mappings are changed. Each run prints one line, `code= stub= dice_skipped= unrewritable= unmatched_stub= bad_images=`:
+
+```bash
+rewrite-dyld-cache --dry-run /path/to/System/Library/dyld dyld_shared_cache_arm64e
+rewrite-dyld-cache /path/to/System/Library/dyld dyld_shared_cache_arm64e
+# exit 1 if any rewrite is still pending or PAC encodings remain in stub text
+rewrite-dyld-cache --verify /path/to/System/Library/dyld dyld_shared_cache_arm64e
+# exit 0 only if the cache lists libdispatch and its dyld matches <root>/usr/lib/dyld
+rewrite-dyld-cache --check-consistency /path/to/System/Library/dyld dyld_shared_cache_arm64e /path/to/root
+```
+
 ## Benchmarks (Ampere Altra Q80-30, Neoverse N1)
 
 Built with `clang 21.1.8 -O2 -fno-stack-protector` (3-round median on bare-metal & KVM `-cpu host`; 1 round on QEMU TCG `neoverse-n2,pauth-impdef=on`; identical checksums across all runs):
@@ -57,7 +68,8 @@ Notes:
 
 - `include/pac_rewrite.h` — instruction rewriter (APSL-2.0, zero external headers)
 - `patches/xnulinux/` — patches against `AFK-surf/xnulinux` (`1d2af51`)
-- `tools/` — `rewrite_macho_tree.c`, `scan_pac.py`
+- `tools/` — `rewrite_macho_tree.c`, `rewrite_dyld_cache.c`, `scan_pac.py`
+- `tests/` — `dyld_cache_fixture.py` (synthetic cache, run as `checks.aarch64-linux.rewrite-dyld-cache-fixture`)
 - `benchmarks/` — `bench_pac.c`, `cpu_bench.c`, `zlib_bench.c`
 - `scripts/` — KVM/TCG test and HFS+ image scripts
 
