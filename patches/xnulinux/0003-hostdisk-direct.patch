@@ -1,0 +1,87 @@
+diff -ruN a/fki-ko/fki_common.c b/fki-ko/fki_common.c
+--- a/fki-ko/fki_common.c
++++ b/fki-ko/fki_common.c
+@@ -439,9 +439,9 @@
+ 
+ /* ---- host file backing store ---- */
+ 
+-void *fki_file_open(const char *path, int writable, fki_u64 *size)
++void *fki_file_open(const char *path, int flags, fki_u64 *size)
+ {
+-	struct file *f = filp_open(path, (writable ? O_RDWR : O_RDONLY) | O_LARGEFILE, 0);
++	struct file *f = filp_open(path, ((flags & FKI_FILE_WRITE) ? O_RDWR : O_RDONLY) | ((flags & FKI_FILE_DIRECT) ? O_DIRECT : 0) | O_LARGEFILE, 0);
+ 
+ 	if (IS_ERR(f))
+ 		return NULL;
+diff -ruN a/fki-ko/fki.h b/fki-ko/fki.h
+--- a/fki-ko/fki.h
++++ b/fki-ko/fki.h
+@@ -206,7 +206,9 @@
+  * it lets Linux run (IRQs and preemption on) for the I/O, copies through a Linux bounce buffer to or from buf
+  * (with IRQs off again), and returns the bytes moved or a negative errno.
+  */
+-void *fki_file_open(const char *path, int writable, fki_u64 *size);
++#define FKI_FILE_WRITE  1	/* open read-write, not read-only */
++#define FKI_FILE_DIRECT 2	/* O_DIRECT: no guest page cache, so nothing of the file is carried across a VM snapshot */
++void *fki_file_open(const char *path, int flags, fki_u64 *size);
+ long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off);
+ /*
+  * What was written to a host file to stable storage (vfs_fsync, data and metadata); from inside fki_enter(), as
+diff -ruN a/linux/include/linux/fki.h b/linux/include/linux/fki.h
+--- a/linux/include/linux/fki.h
++++ b/linux/include/linux/fki.h
+@@ -201,7 +201,9 @@
+  * it lets Linux run (IRQs and preemption on) for the I/O, copies through a Linux bounce buffer to or from buf
+  * (with IRQs off again), and returns the bytes moved or a negative errno.
+  */
+-void *fki_file_open(const char *path, int writable, fki_u64 *size);
++#define FKI_FILE_WRITE  1	/* open read-write, not read-only */
++#define FKI_FILE_DIRECT 2	/* O_DIRECT: no guest page cache, so nothing of the file is carried across a VM snapshot */
++void *fki_file_open(const char *path, int flags, fki_u64 *size);
+ long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off);
+ /*
+  * What was written to a host file to stable storage (vfs_fsync, data and metadata); from inside fki_enter(), as
+diff -ruN a/xnu-ko/test/test.c b/xnu-ko/test/test.c
+--- a/xnu-ko/test/test.c
++++ b/xnu-ko/test/test.c
+@@ -119,7 +119,7 @@
+  * host_in, or host_in_err when it is not 0. fki_file_sync answers host_sync and counts the calls.
+  */
+ static const void *host_in; static unsigned long host_in_len; static long host_in_err, host_sync; static int host_syncs;
+-void *fki_file_open(const char *path, int writable, fki_u64 *size) { if (size) *size = 1 << 20; return host_files ? &host_files : 0; }
++void *fki_file_open(const char *path, int flags, fki_u64 *size) { if (size) *size = 1 << 20; return host_files ? &host_files : 0; }
+ long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off)
+ {
+ 	if (write || off < 1 << 20) return -9;
+diff -ruN a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
+--- a/xnu-ko/xnu_main.c
++++ b/xnu-ko/xnu_main.c
+@@ -158,8 +158,10 @@
+ /* A root disk backed by a host file (an HFS+ image): XNU's memdev md0 in host mode (LINUX64_CALL_RAMDISK_SIZE, _RW). */
+ static char *hostdisk;
+ static int hostdisk_rw;
++static int hostdisk_direct;
+ module_param(hostdisk, charp, 0444);
+ module_param(hostdisk_rw, int, 0444);
++module_param(hostdisk_direct, int, 0444);
+ static void *hd_file; static fki_u64 hd_size;
+ /*
+  * fki's byte channels (fki.h: /dev/xnu-chan0, /dev/xnu-chan1 on the host). Channel 0 is this module's: what a host
+@@ -1574,7 +1576,7 @@
+ 		const char *pg = vm16k ? cmdline_16k : cmdline_4k;
+ 		x_memcpy(ba->CommandLine + x_strlen(ba->CommandLine), pg, x_strlen(pg) + 1);
+ 	}
+-	if (rd_size || hd_file) {
++	if (rd_size || (hd_file && !dk_file)) {
+ 		const char *rd = " rd=md0";
+ 		x_memcpy(ba->CommandLine + x_strlen(ba->CommandLine), rd, x_strlen(rd) + 1);
+ 	}
+@@ -3424,7 +3426,7 @@
+ 		logkv("xnu: block disk bytes", dk_size);
+ 	}
+ 	if (hostdisk) {
+-		hd_file = fki_file_open(hostdisk, hostdisk_rw, &hd_size);
++		hd_file = fki_file_open(hostdisk, (hostdisk_rw ? FKI_FILE_WRITE : 0) | (hostdisk_direct ? FKI_FILE_DIRECT : 0), &hd_size);
+ 		if (!hd_file) { logs("xnu: cannot open the host disk"); err = -2; goto fail; }
+ 		logkv("xnu: host disk bytes", hd_size);
+ 	}

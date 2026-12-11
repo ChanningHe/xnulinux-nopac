@@ -23,6 +23,7 @@
         patches = [
           ./patches/xnulinux/0001-nopac-support.patch
           ./patches/xnulinux/0002-event-driven-net.patch
+          ./patches/xnulinux/0003-hostdisk-direct.patch
         ];
         postPatch = ''
           cp ${./include/pac_rewrite.h} xnu-ko/pac_rewrite.h
